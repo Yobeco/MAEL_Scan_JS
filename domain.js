@@ -36,6 +36,28 @@ function fallback(item,key){const k=normalizeLang(item.lang), msgKey=KEY[key]||k
 const TOKEN_RE=/[\p{L}\p{N}_\u0300-\u036f]+(?:['’ʼ][\p{L}\p{N}_\u0300-\u036f]+)*(?:[-‐‑][\p{L}\p{N}_\u0300-\u036f]+(?:['’ʼ][\p{L}\p{N}_\u0300-\u036f]+)*)*|…|\.{3,}|[^\p{L}\p{N}_\s]/gu;
 const COMPOSED={fr:['au fur et à mesure','à moins que','à cause de','au-dessus de','en face de','tout de suite','ainsi que','alors que','après que','attendu que','aussitôt que','autant que','avant que','bien que','cependant que','dès que','de même que','de sorte que','depuis que','grâce à','parce que','pendant que','pourvu que','selon que','si bien que','tant que','tandis que','vu que','en effet','peu à peu','de temps en temps']};
 function segments(text,lang){const ref=(lang||'fr').slice(0,2).toLowerCase(), phrases=COMPOSED[ref]||[]; if(!text)return[]; if(!phrases.length)return text.match(TOKEN_RE)||[]; const sorted=[...phrases].sort((a,b)=>b.length-a.length), re=new RegExp(`(?<![\\p{L}\\p{N}_])(?:${sorted.map(x=>x.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/ /g,'\\s+')).join('|')})(?![\\p{L}\\p{N}_])`,'giu'); const out=[];let start=0,m; while((m=re.exec(text))){out.push(...(text.slice(start,m.index).match(TOKEN_RE)||[]),m[0]);start=m.index+m[0].length;}out.push(...(text.slice(start).match(TOKEN_RE)||[]));return out;}
+// Pause Dicter dérivée de la graphie source, pas du texte de ponctuation prononcé.
+export function dicterPauseMs(originalGroup, factor = 0.3) {
+  const codePoints = Array.from(String(originalGroup ?? '')).length;
+  return Math.max(300, Math.min(4000, codePoints * factor * 1000));
+}
+
+// Ordonnanceur pur pour validation simulée et intégration du moteur TTS.
+export async function runDicterSequence({ spokenGroups, originalGroups, slow = false, speak, wait, isCurrent = () => true }) {
+  const spoken = Array.from(spokenGroups || []);
+  const original = Array.from(originalGroups || []);
+  if (spoken.length !== original.length) throw new Error('Les groupes Dicter prononcés et originaux doivent correspondre.');
+  for (let i = 0; i < spoken.length; i++) {
+    if (!isCurrent() || !(await speak(spoken[i], 1)) || !isCurrent()) return false;
+    if (slow) {
+      if (!(await wait(1000)) || !isCurrent()) return false;
+      if (!(await speak(spoken[i], 0.7)) || !isCurrent()) return false;
+    }
+    if (!(await wait(dicterPauseMs(original[i], slow ? 0.5 : 0.3))) || !isCurrent()) return false;
+  }
+  return true;
+}
+
 export function buildSetup(item){const key=normalizeLang(item.lang), resolved=resolveLang(key); if(resolved==null)return fallback(item,'unknownLang'); const lang2=(item.lang||'fr').slice(0,2).toLowerCase();
   if(item.mode==='dicter'||item.mode==='epeler') { if(Array.from(item.text,c=>emojicp(c.codePointAt(0))).some(Boolean))return fallback(item,'emoji');const d=epelFor(item.lang);if(!d)return fallback(item,'unavailable');
     if(item.mode==='epeler')return {settings:{lang:resolved},to_pronounce:Array.from(item.text,ch=>Object.hasOwn(d,ch)?d[ch]:ch),to_show:message('epeler',item.lang),mode:'epeler'};

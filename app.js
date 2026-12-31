@@ -1,5 +1,5 @@
 import QrScanner from 'qr-scanner';
-import { parsePayload, buildSetup, message } from './domain.js';
+import { parsePayload, buildSetup, message, runDicterSequence } from './domain.js';
 import { fetchCloudAudio } from './cloud-audio.js';
 import { TABLES } from './tables.js';
 
@@ -28,6 +28,7 @@ class SpeechController {
     #unlocked = false;
     #sequence = 0;
     #timer = null;
+    #pendingResolvers = new Set();
 
     constructor({ lang = 'fr-FR' } = {}) {
         this.lang = browserSpeechLang(lang);
@@ -53,6 +54,7 @@ class SpeechController {
     cancel() {
         this.#sequence += 1;
         if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null; }
+        for (const resolve of [...this.#pendingResolvers]) resolve(false);
         if (this.isSupported) window.speechSynthesis.cancel();
     }
 
@@ -81,6 +83,52 @@ class SpeechController {
             this.#timer = null;
             if (sequence === this.#sequence) window.speechSynthesis.speak(utterance);
         }, 50);
+    }
+
+    // Dicter applique les pauses après chaque lecture normale, y compris le dernier groupe.
+    speakDicter(spokenGroups, originalGroups, slow = false, lang = 'fr') {
+        if (!this.isSupported) return;
+        this.cancel();
+        const sequence = this.#sequence;
+        const current = () => sequence === this.#sequence;
+        const wait = (ms) => new Promise((resolve) => {
+            let timer;
+            const finish = (value) => {
+                if (!this.#pendingResolvers.delete(cancel)) return;
+                clearTimeout(timer);
+                resolve(value);
+            };
+            const cancel = () => finish(false);
+            this.#pendingResolvers.add(cancel);
+            timer = setTimeout(() => finish(current()), ms);
+        });
+        const speak = (text, rate) => new Promise((resolve) => {
+            if (!current()) return resolve(false);
+            const utterance = new SpeechSynthesisUtterance(String(text ?? '').trim());
+            utterance.lang = browserSpeechLang(lang);
+            utterance.rate = rate;
+            utterance.pitch = 1;
+            utterance.volume = 1;
+            let settled = false;
+            const finish = (value) => {
+                if (settled) return;
+                settled = true;
+                this.#pendingResolvers.delete(cancel);
+                resolve(value);
+            };
+            const cancel = () => finish(false);
+            this.#pendingResolvers.add(cancel);
+            utterance.onend = () => finish(current());
+            utterance.onerror = () => finish(false);
+            if (current()) window.speechSynthesis.speak(utterance);
+            else finish(false);
+        });
+        // Conserve la petite temporisation iOS déjà utilisée par les lectures ordinaires.
+        wait(50).then((ready) => {
+            if (ready && current()) {
+                runDicterSequence({ spokenGroups, originalGroups, slow, speak, wait, isCurrent: current });
+            }
+        });
     }
 
     // Même moteur, mêmes paramètres et délai iOS Alpha; séquence les segments sans annulation intermédiaire.
@@ -377,7 +425,11 @@ class ScanApp {
         }
         if (action.kind === 'tts') {
             this.setReplayControls(true, true);
-            this.speech.speakMany(action.setup.to_pronounce, rate, true, action.setup.settings?.lang ?? 'fr');
+            if (action.setup.mode === 'dicter' && Array.isArray(action.setup.list_gds)) {
+                this.speech.speakDicter(action.setup.to_pronounce, action.setup.list_gds, rate === 0.7, action.setup.settings?.lang ?? 'fr');
+            } else {
+                this.speech.speakMany(action.setup.to_pronounce, rate, true, action.setup.settings?.lang ?? 'fr');
+            }
         }
     }
 
@@ -506,7 +558,11 @@ class ScanApp {
             this.setReplayControls(true, true);
             this.resultEl.value = setup.to_show;
             this.autoResize();
-            this.speech.speakMany(setup.to_pronounce, this.pendingRate, true, setup.settings?.lang ?? 'fr');
+            if (setup.mode === 'dicter' && Array.isArray(setup.list_gds)) {
+                this.speech.speakDicter(setup.to_pronounce, setup.list_gds, this.pendingRate === 0.7, setup.settings?.lang ?? 'fr');
+            } else {
+                this.speech.speakMany(setup.to_pronounce, this.pendingRate, true, setup.settings?.lang ?? 'fr');
+            }
         } catch (err) {
             console.error('Erreur de décodage QR :', err);
             this.resultEl.value = `Erreur : ${err.message}`;
