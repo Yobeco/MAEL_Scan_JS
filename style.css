@@ -130,6 +130,26 @@ body {
     transition: height 0.15s ease;
 }
 
+/* ---------- Commandes de lecture (présentation uniquement) ---------- */
+.transport-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    max-width: 320px;
+}
+
+.transport-icon {
+    display: block;
+    width: 75px;
+    height: 75px;
+    object-fit: contain;
+}
+
+.transport-icon[hidden] {
+    display: none;
+}
+
 /* ---------- Boutons-images (aspect plat) ---------- */
 .scan-btn {
     background: none;
@@ -263,5 +283,3 @@ margin-top: -12px;
     text-align: center;
     line-height: 1.3;
 }
-
-
