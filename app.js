@@ -161,14 +161,33 @@ class ScanApp {
         this.operationId = 0;
         this.activeScanToken = null;
         this.cloudAudio = new Audio();
-        this.cloudAudioToken = 0;
+        this.cloudPlaybackOperation = null;
         this.cloudAudio.addEventListener('ended', () => {
-            if (this.cloudAudioToken === this.operationId) this.setTransport(false);
+            const operation = this.cloudPlaybackOperation;
+            if (!this.isCurrentCloudPlayback(operation) || !this.cloudAudio.ended) return;
+            this.setTransport(false);
+            this.cloudPlaybackOperation = null;
         });
         this.cloudAudio.addEventListener('play', () => {
-            if (this.cloudAudioToken === this.operationId) this.setTransport(true);
+            const operation = this.cloudPlaybackOperation;
+            if (this.isCurrentCloudPlayback(operation) && !this.cloudAudio.paused) {
+                this.setTransport(true, true);
+            }
+        });
+        this.cloudAudio.addEventListener('pause', () => {
+            const operation = this.cloudPlaybackOperation;
+            if (this.isCurrentCloudPlayback(operation) && this.cloudAudio.paused && !this.cloudAudio.ended) {
+                this.setTransport(true, false);
+            }
+        });
+        this.cloudAudio.addEventListener('error', () => {
+            const operation = this.cloudPlaybackOperation;
+            if (this.isCurrentCloudPlayback(operation)) {
+                this.handleCloudPlayFailure(operation, this.cloudAudio.error || new Error('Erreur média'));
+            }
         });
         this.bindTransport();
+        this.setTransport(false);
 
         // Bouton "Scanner" : ouvre la caméra, lecture à vitesse normale
         scanBtn.addEventListener('click', () => this.startScan(1));
@@ -195,6 +214,8 @@ class ScanApp {
         window.addEventListener('pagehide', () => {
             this.operationId += 1;
             this.activeScanToken = null;
+            this.cloudPlaybackOperation = null;
+            this.setTransport(false);
             this.scanner.stop();
             this.speech.cancel();
             this.cloudAudio.pause();
@@ -250,9 +271,10 @@ class ScanApp {
         this.activeScanToken = null;
         this.scanner.stop();
         this.speech.cancel();
-        this.cloudAudio.pause();
-        this.cloudAudioToken = this.operationId;
+        // Invalider avant pause(): son événement peut être asynchrone et obsolète.
+        this.cloudPlaybackOperation = null;
         this.setTransport(false);
+        this.cloudAudio.pause();
         this.setReplayControls(false, false);
         return this.operationId;
     }
@@ -340,17 +362,43 @@ class ScanApp {
         }
     }
 
+    isCurrentCloudPlayback(operation) {
+        return operation !== null && operation === this.operationId &&
+            operation === this.cloudPlaybackOperation && this.lastAction?.kind === 'cloud';
+    }
+
     bindTransport() {
         const back = document.getElementById('back2sBtn');
         const toggle = document.getElementById('playPauseBtn');
         const forward = document.getElementById('foward2sBtn');
-        back?.addEventListener('click', () => { this.cloudAudio.currentTime = Math.max(0, this.cloudAudio.currentTime - 2); });
-        forward?.addEventListener('click', () => { this.cloudAudio.currentTime = Math.min(this.cloudAudio.duration || Infinity, this.cloudAudio.currentTime + 2); });
-        toggle?.addEventListener('click', () => {
-            if (this.cloudAudio.paused) this.cloudAudio.play(); else this.cloudAudio.pause();
-            const imgs = toggle.querySelectorAll('img');
-            if (imgs.length > 1) { imgs[0].hidden = !this.cloudAudio.paused; imgs[1].hidden = this.cloudAudio.paused; }
+        back?.addEventListener('click', () => {
+            if (!this.isCurrentCloudPlayback(this.cloudPlaybackOperation)) return;
+            this.cloudAudio.currentTime = Math.max(0, this.cloudAudio.currentTime - 2);
         });
+        forward?.addEventListener('click', () => {
+            if (!this.isCurrentCloudPlayback(this.cloudPlaybackOperation)) return;
+            this.cloudAudio.currentTime = Math.min(this.cloudAudio.duration || Infinity, this.cloudAudio.currentTime + 2);
+        });
+        toggle?.addEventListener('click', () => {
+            const operation = this.cloudPlaybackOperation;
+            if (!this.isCurrentCloudPlayback(operation)) return;
+            if (this.cloudAudio.paused) {
+                // Do not change the icon optimistically: play() can reject on iOS/Safari.
+                this.cloudAudio.play().catch(err => {
+                    this.handleCloudPlayFailure(operation, err);
+                    alert(`Lecture cloud indisponible : ${err.message}`);
+                });
+            } else {
+                this.cloudAudio.pause();
+            }
+        });
+    }
+
+    handleCloudPlayFailure(operation, err) {
+        if (!this.isCurrentCloudPlayback(operation)) return;
+        this.cloudPlaybackOperation = null;
+        this.setTransport(false);
+        console.error('Erreur de reprise audio cloud :', err);
     }
 
     async playCloud(item, operation, action) {
@@ -377,17 +425,33 @@ class ScanApp {
             window.speechSynthesis.speak(utterance);
         }
         this.cloudAudio.pause();
-        this.cloudAudioToken = operation;
+        this.cloudPlaybackOperation = operation;
         this.cloudAudio.src = action.objectUrl;
         this.cloudAudio.currentTime = 0;
-        await this.cloudAudio.play();
-        if (operation !== this.operationId) return;
-        this.setTransport(true);
+        try {
+            await this.cloudAudio.play();
+        } catch (err) {
+            this.handleCloudPlayFailure(operation, err);
+            throw err;
+        }
+        if (!this.isCurrentCloudPlayback(operation)) return;
+        this.setTransport(true, !this.cloudAudio.paused);
     }
 
-    setTransport(visible) {
+    setTransport(visible, playing = false) {
         const controls = document.querySelector('.transport-controls');
-        if (controls) controls.hidden = !visible;
+        if (controls) {
+            controls.hidden = !visible;
+            // The author's .transport-controls { display:flex } can override UA [hidden].
+            controls.style.display = visible ? '' : 'none';
+        }
+        const toggle = document.getElementById('playPauseBtn');
+        const imgs = toggle?.querySelectorAll('img');
+        if (imgs?.length > 1) {
+            imgs[0].hidden = Boolean(playing);  // Play.png visible only while paused.
+            imgs[1].hidden = !playing;         // Pause.png visible only while playing.
+        }
+        if (toggle) toggle.setAttribute('aria-label', playing ? 'Mettre en pause' : 'Reprendre la lecture');
     }
 
     /* ---------- Résultat d'un scan ---------- */
