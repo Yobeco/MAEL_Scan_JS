@@ -7,6 +7,8 @@ import { fetchCloudAudio } from './cloud-audio.js';
  * ============================================================ */
 class SpeechController {
     #unlocked = false;
+    #sequence = 0;
+    #timer = null;
 
     constructor({ lang = 'fr-FR' } = {}) {
         this.lang = lang;
@@ -30,6 +32,8 @@ class SpeechController {
     }
 
     cancel() {
+        this.#sequence += 1;
+        if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null; }
         if (this.isSupported) window.speechSynthesis.cancel();
     }
 
@@ -44,6 +48,7 @@ class SpeechController {
         if (!clean) return;
 
         this.cancel();
+        const sequence = this.#sequence;
 
         const utterance = new SpeechSynthesisUtterance(clean);
         utterance.lang = this.lang;
@@ -53,16 +58,20 @@ class SpeechController {
 
         // iOS a parfois besoin que la boucle d'événements se termine
         // après la fermeture de la caméra avant d'accepter le speak().
-        setTimeout(() => window.speechSynthesis.speak(utterance), 50);
+        this.#timer = setTimeout(() => {
+            this.#timer = null;
+            if (sequence === this.#sequence) window.speechSynthesis.speak(utterance);
+        }, 50);
     }
 
     // Même moteur, mêmes paramètres et délai iOS Alpha; séquence les segments sans annulation intermédiaire.
-    speakMany(texts, rate = 1) {
+    speakMany(texts, rate = 1, cancelCurrent = true) {
         if (!this.isSupported) return;
         const queue = Array.from(texts || []).map(v => String(v ?? '').trim()).filter(Boolean);
-        this.cancel();
+        if (cancelCurrent) this.cancel();
+        const sequence = this.#sequence;
         const next = () => {
-            if (!queue.length) return;
+            if (sequence !== this.#sequence || !queue.length) return;
             const utterance = new SpeechSynthesisUtterance(queue.shift());
             utterance.lang = this.lang;
             utterance.rate = rate;
@@ -72,7 +81,10 @@ class SpeechController {
             utterance.onerror = next;
             window.speechSynthesis.speak(utterance);
         };
-        setTimeout(next, 50);
+        this.#timer = setTimeout(() => {
+            this.#timer = null;
+            if (sequence === this.#sequence) next();
+        }, 50);
     }
 }
 
@@ -131,11 +143,17 @@ class ScanApp {
 
         /** Vitesse à appliquer au prochain résultat scanné. */
         this.pendingRate = 1;
-        this.lastSetup = null;
-        this.lastCloud = null;
+        this.lastAction = null; // { kind: 'tts', setup } ou { kind: 'cloud', item, objectUrl }
+        this.operationId = 0;
+        this.activeScanToken = null;
         this.cloudAudio = new Audio();
-        this.cloudAudio.addEventListener('ended', () => { this.lastCloud = this.cloudAudio.src; this.setTransport(false); });
-        this.cloudAudio.addEventListener('play', () => this.setTransport(true));
+        this.cloudAudioToken = 0;
+        this.cloudAudio.addEventListener('ended', () => {
+            if (this.cloudAudioToken === this.operationId) this.setTransport(false);
+        });
+        this.cloudAudio.addEventListener('play', () => {
+            if (this.cloudAudioToken === this.operationId) this.setTransport(true);
+        });
         this.bindTransport();
 
         // Bouton "Scanner" : ouvre la caméra, lecture à vitesse normale
@@ -157,8 +175,12 @@ class ScanApp {
 
         // Nettoyage propre lors de la fermeture de la page
         window.addEventListener('pagehide', () => {
+            this.operationId += 1;
+            this.activeScanToken = null;
             this.scanner.stop();
             this.speech.cancel();
+            this.cloudAudio.pause();
+            this.releaseCloudUrl();
         });
 
         // Ajustement initial
@@ -173,24 +195,49 @@ class ScanApp {
     }
 
     /* ---------- Scan (bouton Scanner) ---------- */
-    async startScan(rate) {
-        // 🔑 Déverrouille la synthèse vocale PENDANT le geste utilisateur
-        this.speech.unlock();
+    beginOperation() {
+        this.operationId += 1;
+        this.activeScanToken = null;
+        this.scanner.stop();
+        this.speech.cancel();
+        this.cloudAudio.pause();
+        this.cloudAudioToken = this.operationId;
+        this.setTransport(false);
+        return this.operationId;
+    }
 
-        // Mémorise la vitesse à appliquer au résultat qui arrivera
-        this.pendingRate = rate;
-
-        if (!(await QrScannerController.hasCamera())) {
-            alert("Aucune caméra détectée sur cet appareil.");
-            return;
+    releaseCloudUrl() {
+        const action = this.lastAction;
+        if (action?.kind === 'cloud' && action.objectUrl) {
+            if (this.cloudAudio.src === action.objectUrl) this.cloudAudio.removeAttribute('src');
+            URL.revokeObjectURL(action.objectUrl);
+            action.objectUrl = null;
         }
+    }
 
-        this.overlayEl.classList.remove('hidden');
-        this.overlayEl.setAttribute('aria-hidden', 'false');
+    /* ---------- Scan (bouton Scanner) ---------- */
+    async startScan(rate) {
+        const operation = this.beginOperation();
+        // Après l’annulation de l’opération précédente, dans le même geste iOS.
+        this.speech.unlock();
+        this.pendingRate = rate;
+        this.activeScanToken = operation;
 
         try {
+            if (!(await QrScannerController.hasCamera())) {
+                if (operation === this.operationId) {
+                    this.activeScanToken = null;
+                    alert("Aucune caméra détectée sur cet appareil.");
+                }
+                return;
+            }
+            if (operation !== this.operationId) return;
+            this.overlayEl.classList.remove('hidden');
+            this.overlayEl.setAttribute('aria-hidden', 'false');
             await this.scanner.start();
+            if (operation !== this.operationId) this.scanner.stop();
         } catch (err) {
+            if (operation !== this.operationId) return;
             console.error('Erreur caméra :', err);
             alert(
                 "Impossible d'accéder à la caméra.\n" +
@@ -201,27 +248,41 @@ class ScanApp {
         }
     }
 
-    stopScan() {
+    stopScan(invalidate = true) {
+        if (invalidate) {
+            this.beginOperation();
+            this.activeScanToken = null;
+        }
         this.scanner.stop();
         this.overlayEl.classList.add('hidden');
         this.overlayEl.setAttribute('aria-hidden', 'true');
     }
 
-    /* ---------- Relecture (boutons Réécouter / Lent) ---------- */
-    /**
-     * Relit le texte déjà présent dans le textarea, sans ouvrir la caméra.
-     * @param {number} rate  Vitesse de lecture (1 = normal, 0.7 = lent)
-     */
+    /* ---------- Relecture (boutons Répéter / Lent) ---------- */
     replay(rate) {
-        // Le clic utilisateur suffit à autoriser la lecture sur iOS
-        this.speech.unlock();
-
-        const sequence = this.lastSetup?.to_pronounce || [this.resultEl.value.trim()];
-        if (!sequence.some(text => String(text).trim())) {
+        const action = this.lastAction;
+        if (!action) {
             alert("Aucun texte à relire.");
             return;
         }
-        this.speech.speakMany(sequence, rate);
+        if (action.kind === 'cloud' && !action.objectUrl) {
+            // Le téléchargement initial reste propriétaire de l'opération en cours.
+            return;
+        }
+        const operation = this.beginOperation();
+        // Après l’annulation, sans quitter le gestionnaire synchrone du clic.
+        this.speech.unlock();
+        if (action.kind === 'cloud') {
+            // Réutiliser exactement le Blob MP3 obtenu au scan : aucun nouveau fetch,
+            // et repartir du début même si le lecteur était en pause ou en fin.
+            this.playCloudBlob(action, operation, true).catch(err => {
+                if (operation !== this.operationId) return;
+                console.error('Erreur audio cloud :', err);
+                alert(`Lecture cloud indisponible : ${err.message}`);
+            });
+            return;
+        }
+        if (action.kind === 'tts') this.speech.speakMany(action.setup.to_pronounce, rate);
     }
 
     bindTransport() {
@@ -237,14 +298,33 @@ class ScanApp {
         });
     }
 
-    async playCloud(item) {
+    async playCloud(item, operation, action) {
         const blob = await fetchCloudAudio(item.mode, item.id);
+        if (operation !== this.operationId) return; // Réponse réseau périmée.
         const objectUrl = URL.createObjectURL(blob);
+        if (operation !== this.operationId) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+        }
+        this.releaseCloudUrl();
+        action.objectUrl = objectUrl;
+        await this.playCloudBlob(action, operation);
+    }
+
+    async playCloudBlob(action, operation, fromUserGesture = false) {
+        if (operation !== this.operationId || !action.objectUrl) return;
+        if (fromUserGesture && this.speech.isSupported) {
+            const utterance = new SpeechSynthesisUtterance(' ');
+            utterance.volume = 0;
+            utterance.rate = 10;
+            window.speechSynthesis.speak(utterance);
+        }
         this.cloudAudio.pause();
-        if (this.lastCloud && this.lastCloud.startsWith('blob:')) URL.revokeObjectURL(this.lastCloud);
-        this.lastCloud = objectUrl;
-        this.cloudAudio.src = objectUrl;
+        this.cloudAudioToken = operation;
+        this.cloudAudio.src = action.objectUrl;
+        this.cloudAudio.currentTime = 0;
         await this.cloudAudio.play();
+        if (operation !== this.operationId) return;
         this.setTransport(true);
     }
 
@@ -255,15 +335,23 @@ class ScanApp {
 
     /* ---------- Résultat d'un scan ---------- */
     handleResult(result) {
+        const scanToken = this.activeScanToken;
+        if (scanToken === null || scanToken !== this.operationId) return;
+        this.activeScanToken = null;
+        this.stopScan(false);
+        const operation = this.beginOperation();
+        this.lastAction = null;
         this.autoResize();
-        this.stopScan();
         try {
             const item = parsePayload(result.data);
             if (item.kind === 'cloud') {
                 this.resultEl.value = message('drive', 'fr');
                 this.autoResize();
-                this.lastSetup = null;
-                this.playCloud(item).catch(err => {
+                this.releaseCloudUrl();
+                const action = { kind: 'cloud', item, objectUrl: null };
+                this.lastAction = action;
+                this.playCloud(item, operation, action).catch(err => {
+                    if (operation !== this.operationId) return;
                     console.error('Erreur audio cloud :', err);
                     this.resultEl.value = message('error', 'fr');
                     this.autoResize();
@@ -272,7 +360,8 @@ class ScanApp {
                 return;
             }
             const setup = buildSetup(item);
-            this.lastSetup = setup;
+            this.releaseCloudUrl();
+            this.lastAction = { kind: 'tts', setup };
             this.resultEl.value = setup.to_show;
             this.autoResize();
             this.speech.speakMany(setup.to_pronounce, this.pendingRate);
@@ -283,6 +372,7 @@ class ScanApp {
             alert(`Erreur : ${err.message}`);
         }
     }
+
 }
 
 /* ============================================================
