@@ -135,6 +135,17 @@ class ScanApp {
         this.overlayEl = overlayEl;
         this.repetBtn = repetBtn;
         this.slowBtn = slowBtn;
+        // Keep the exact enabled inline appearance (if any) and make the
+        // disabled state visible even though the controls are image-only.
+        this.replayControlStyles = new Map([repetBtn, slowBtn].map((button) => [button, {
+            opacity: button.style.opacity,
+            filter: button.style.filter,
+            cursor: button.style.cursor,
+            pointerEvents: button.style.pointerEvents,
+            tabindex: button.getAttribute('tabindex'),
+            nativeDisabled: 'disabled' in button,
+        }]));
+        this.replayEnabled = { normal: false, slow: false };
         this.setReplayControls(false, false);
 
         this.speech = new SpeechController({ lang: 'fr-FR' });
@@ -163,10 +174,14 @@ class ScanApp {
         scanBtn.addEventListener('click', () => this.startScan(1));
 
         // Bouton "Réécouter" : relit le texte affiché à vitesse normale
-        repetBtn.addEventListener('click', () => this.replay(1));
+        repetBtn.addEventListener('click', () => {
+            if (this.replayEnabled.normal) this.replay(1);
+        });
 
         // Bouton "Lent" : relit le texte affiché à vitesse lente (0.7)
-        slowBtn.addEventListener('click', () => this.replay(0.7));
+        slowBtn.addEventListener('click', () => {
+            if (this.replayEnabled.slow) this.replay(0.7);
+        });
 
         // Fermeture de l'overlay caméra
         closeBtn.addEventListener('click', () => this.stopScan());
@@ -198,8 +213,35 @@ class ScanApp {
     }
 
     setReplayControls(normalEnabled, slowEnabled) {
-        this.repetBtn.disabled = !normalEnabled;
-        this.slowBtn.disabled = !slowEnabled;
+        this.replayEnabled.normal = Boolean(normalEnabled);
+        this.replayEnabled.slow = Boolean(slowEnabled);
+        this.setReplayControl(this.repetBtn, this.replayEnabled.normal);
+        this.setReplayControl(this.slowBtn, this.replayEnabled.slow);
+    }
+
+    setReplayControl(button, enabled) {
+        const original = this.replayControlStyles.get(button);
+        if (!original) return;
+
+        // Native controls receive the actual disabled state; generic elements
+        // also get keyboard/pointer suppression and a handler-level guard.
+        if (original.nativeDisabled) button.disabled = !enabled;
+        button.setAttribute('aria-disabled', String(!enabled));
+        if (!original.nativeDisabled) {
+            if (enabled) {
+                if (original.tabindex === null) button.removeAttribute('tabindex');
+                else button.setAttribute('tabindex', original.tabindex);
+            } else {
+                button.setAttribute('tabindex', '-1');
+            }
+            button.style.pointerEvents = enabled ? original.pointerEvents : 'none';
+        }
+
+        // No disabled selector exists in the shipped CSS. These temporary
+        // inline cues affect only disabled controls and restore exact values.
+        button.style.opacity = enabled ? original.opacity : '0.42';
+        button.style.filter = enabled ? original.filter : 'grayscale(1)';
+        button.style.cursor = enabled ? original.cursor : 'not-allowed';
     }
 
     /* ---------- Scan (bouton Scanner) ---------- */
