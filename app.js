@@ -133,6 +133,9 @@ class ScanApp {
     constructor({ resultEl, overlayEl, videoEl, closeBtn, scanBtn, repetBtn, slowBtn }) {
         this.resultEl = resultEl;
         this.overlayEl = overlayEl;
+        this.repetBtn = repetBtn;
+        this.slowBtn = slowBtn;
+        this.setReplayControls(false, false);
 
         this.speech = new SpeechController({ lang: 'fr-FR' });
 
@@ -194,6 +197,11 @@ class ScanApp {
         el.style.height = el.scrollHeight + 'px';
     }
 
+    setReplayControls(normalEnabled, slowEnabled) {
+        this.repetBtn.disabled = !normalEnabled;
+        this.slowBtn.disabled = !slowEnabled;
+    }
+
     /* ---------- Scan (bouton Scanner) ---------- */
     beginOperation() {
         this.operationId += 1;
@@ -203,6 +211,7 @@ class ScanApp {
         this.cloudAudio.pause();
         this.cloudAudioToken = this.operationId;
         this.setTransport(false);
+        this.setReplayControls(false, false);
         return this.operationId;
     }
 
@@ -265,14 +274,15 @@ class ScanApp {
             alert("Aucun texte à relire.");
             return;
         }
-        if (action.kind === 'cloud' && !action.objectUrl) {
-            // Le téléchargement initial reste propriétaire de l'opération en cours.
+        if (action.kind === 'cloud' && (!action.objectUrl || rate !== 1)) {
+            // Aucun téléchargement de remplacement : attendre le Blob, et pas de mode lent Cloud.
             return;
         }
         const operation = this.beginOperation();
         // Après l’annulation, sans quitter le gestionnaire synchrone du clic.
         this.speech.unlock();
         if (action.kind === 'cloud') {
+            this.setReplayControls(true, false);
             // Réutiliser exactement le Blob MP3 obtenu au scan : aucun nouveau fetch,
             // et repartir du début même si le lecteur était en pause ou en fin.
             this.playCloudBlob(action, operation, true).catch(err => {
@@ -282,7 +292,10 @@ class ScanApp {
             });
             return;
         }
-        if (action.kind === 'tts') this.speech.speakMany(action.setup.to_pronounce, rate);
+        if (action.kind === 'tts') {
+            this.setReplayControls(true, true);
+            this.speech.speakMany(action.setup.to_pronounce, rate);
+        }
     }
 
     bindTransport() {
@@ -308,6 +321,8 @@ class ScanApp {
         }
         this.releaseCloudUrl();
         action.objectUrl = objectUrl;
+        // Le replay normal réutilise ce même object URL; le replay lent n'est pas applicable.
+        this.setReplayControls(true, false);
         await this.playCloudBlob(action, operation);
     }
 
@@ -340,6 +355,7 @@ class ScanApp {
         this.activeScanToken = null;
         this.stopScan(false);
         const operation = this.beginOperation();
+        this.releaseCloudUrl();
         this.lastAction = null;
         this.autoResize();
         try {
@@ -362,6 +378,7 @@ class ScanApp {
             const setup = buildSetup(item);
             this.releaseCloudUrl();
             this.lastAction = { kind: 'tts', setup };
+            this.setReplayControls(true, true);
             this.resultEl.value = setup.to_show;
             this.autoResize();
             this.speech.speakMany(setup.to_pronounce, this.pendingRate);
