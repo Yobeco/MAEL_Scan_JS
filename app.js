@@ -1,17 +1,36 @@
 import QrScanner from 'qr-scanner';
 import { parsePayload, buildSetup, message } from './domain.js';
 import { fetchCloudAudio } from './cloud-audio.js';
+import { TABLES } from './tables.js';
 
 /* ============================================================
  * SpeechController — Gère la synthèse vocale (Web Speech API)
  * ============================================================ */
+function browserSpeechLang(lang) {
+    const requested = String(lang ?? '').trim();
+    if (!requested) return 'fr-FR';
+
+    // setup.settings.lang utilise le code TTS source; la colonne [2] de
+    // lang_tts fournit le tag BCP 47 destiné aux moteurs vocaux navigateur.
+    const rows = Object.values(TABLES.lang_tts);
+    const row = rows.find(entry => entry[2] === requested) ||
+        rows.find(entry => entry[1] === requested);
+    const tag = row?.[2];
+    if (!tag) return 'fr-FR';
+    try {
+        return Intl.getCanonicalLocales(tag)[0] || 'fr-FR';
+    } catch {
+        return 'fr-FR';
+    }
+}
+
 class SpeechController {
     #unlocked = false;
     #sequence = 0;
     #timer = null;
 
     constructor({ lang = 'fr-FR' } = {}) {
-        this.lang = lang;
+        this.lang = browserSpeechLang(lang);
     }
 
     get isSupported() {
@@ -42,7 +61,7 @@ class SpeechController {
      * @param {string} text  Texte à prononcer
      * @param {number} rate  Vitesse (1 = normal, 0.7 = 70 %)
      */
-    speak(text, rate = 1) {
+    speak(text, rate = 1, lang = this.lang) {
         if (!this.isSupported) return;
         const clean = String(text ?? '').trim();
         if (!clean) return;
@@ -51,7 +70,7 @@ class SpeechController {
         const sequence = this.#sequence;
 
         const utterance = new SpeechSynthesisUtterance(clean);
-        utterance.lang = this.lang;
+        utterance.lang = browserSpeechLang(lang);
         utterance.rate = rate;
         utterance.pitch = 1;
         utterance.volume = 1;
@@ -65,7 +84,7 @@ class SpeechController {
     }
 
     // Même moteur, mêmes paramètres et délai iOS Alpha; séquence les segments sans annulation intermédiaire.
-    speakMany(texts, rate = 1, cancelCurrent = true) {
+    speakMany(texts, rate = 1, cancelCurrent = true, lang = 'fr') {
         if (!this.isSupported) return;
         const queue = Array.from(texts || []).map(v => String(v ?? '').trim()).filter(Boolean);
         if (cancelCurrent) this.cancel();
@@ -73,7 +92,7 @@ class SpeechController {
         const next = () => {
             if (sequence !== this.#sequence || !queue.length) return;
             const utterance = new SpeechSynthesisUtterance(queue.shift());
-            utterance.lang = this.lang;
+            utterance.lang = browserSpeechLang(lang);
             utterance.rate = rate;
             utterance.pitch = 1;
             utterance.volume = 1;
@@ -358,7 +377,7 @@ class ScanApp {
         }
         if (action.kind === 'tts') {
             this.setReplayControls(true, true);
-            this.speech.speakMany(action.setup.to_pronounce, rate);
+            this.speech.speakMany(action.setup.to_pronounce, rate, true, action.setup.settings?.lang ?? 'fr');
         }
     }
 
@@ -487,7 +506,7 @@ class ScanApp {
             this.setReplayControls(true, true);
             this.resultEl.value = setup.to_show;
             this.autoResize();
-            this.speech.speakMany(setup.to_pronounce, this.pendingRate);
+            this.speech.speakMany(setup.to_pronounce, this.pendingRate, true, setup.settings?.lang ?? 'fr');
         } catch (err) {
             console.error('Erreur de décodage QR :', err);
             this.resultEl.value = `Erreur : ${err.message}`;
